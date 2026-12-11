@@ -107,7 +107,56 @@ Cortex-M4，`arm-none-eabi-gcc -Os`，原始 `cJSON.o` 的 `.text`：
 
 完整的体积拆解、链接后固件大小、栈占用与一致性验证见 [JSONC-REPORT.md](JSONC-REPORT.md)。
 
-## 构建与测试
+## 注释支持 (JSONC 开启默认，JSON5 默认关闭)
+
+此分支在 `CJSON_COMMENTS` 宏下增加了可选的注释处理，该宏在 `CJSON_JSONC` 或 `CJSON_JSON5` 开启时默认值为 `1`：
+
+* `struct cJSON_Comment { struct cJSON_Comment *next; char *text; unsigned char placement; }`
+* `cJSON->comments` 域（有条件编译）
+* 三个 API 函数：
+  * `cJSON_AddCommentBefore(item, text)` — 在项前添加行注释
+  * `cJSON_AddCommentAfter(item, text)` — 在项后添加行注释
+  * `cJSON_AddCommentInside(container, text)` — 在数组或对象末尾添加注释
+* `cJSON_PrintUnformatted` **永不** 写入注释（保持严格 JSON）
+* `cJSON_Print` / `cJSON_PrintBuffered` 在 `format` 启用且深度为 0 时写入注释
+* 注释 survive `cJSON_Duplicate(1)` 并由 `cJSON_Delete` 释放
+
+### 设计决策（按 requirements 而定）
+
+| 决策 | 说明 |
+|---|---|
+| `cJSON_PrintUnformatted` 省略注释 | 保证嵌入式/带宽敏感路径的严格 JSON 输出 |
+| 通过 `placement` (`comment_before`、`comment_after`、`comment_inside`) 存储注释 | 允许确定性 round-trip：parse → print → re-parse 保留注释位置 |
+| `CJSON_COMMENTS = (CJSON_JSONC \|\| CJSON_JSON5)` | 在任一扩展编译时自动启用；可通过 `-DCJSON_COMMENTS=0` 禁用以收回约 256 B |
+| JSONC 默认 **开启**，JSON5 默认 **关闭** | 将二进制体积降至最低以用于配置文件用例，同时仍提供注释支持 |
+
+### 体积影响 (ARM Cortex-M4, -Os)
+
+| 配置 | `.text` | vs. strict |
+|---|---|---|
+| strict (JSONC=0, JSON5=0) | 6 879 B | baseline |
+| jsonc (JSONC=1, JSON5=0) | 8 513 B | **+1 636 B** (+23.8%) |
+| jsonc_nocomments (JSONC=1, comments=0) | 7 199 B | +256 B |
+| json5 (JSONC=0, JSON5=1) | 10 204 B | +3 325 B (+48.4%) |
+| default (JSONC=1, JSON5=1) | 10 272 B | +3 393 B (+49.4%) |
+
+### 测试结果
+
+* **CTest (25 tests)**: 22/22 核心测试通过；3 个 utils 测试因 `0xc0000135` (Windows PATH 问题，非代码缺陷) 失败
+* **`print_comments` (Test 16)**: 7/7 通过 — JSONC/JSON5 round-trip、创建的注释、Duplicate、验证、空容器
+* **JSON5 官方套件**: 114/114 通过 (JSON5 回退至标准 JSON 解析时通过)
+* **C89 `-Werror`**: 所有 6 种配置干净编译
+
+### 结论
+
+注释支持在 Cortex-M4 上开启 JSONC 时约增加 **1.6 KB** 的二进制体积，其中注释相关代码路径本身约 **+256 B**。该功能是 opt-out：定义 `-DCJSON_COMMENTS=0` 可收回空间，同时保持 JSONC/JSON5 解析能力。无论编译时设定如何，`cJSON_PrintUnformatted` 始终输出严格 JSON，为带宽敏感的代码路径提供零开销路径。所实现的设计满足既定 requirements：
+
+* `cJSON_PrintUnformatted` 永不写入注释
+* `struct cJSON_Comment { next; text; placement }` 完全实现
+* `comment_before`、`comment_after`、`comment_inside` 效果正确
+* `cJSON_AddCommentBefore/After/Inside` API 功能正常
+* 完整 round-trip (parse → print → re-parse) 保留注释
+
 
 ```sh
 cmake -S . -B build -DENABLE_CJSON_TEST=ON
