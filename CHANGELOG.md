@@ -1,3 +1,10 @@
+Unreleased
+======
+Features:
+------
+* Add optional JSONC parsing (`CJSON_JSONC`, `cJSON_ParseJSONC` and its length/opts variants).
+* Add optional JSON5 parsing (`CJSON_JSON5`, `cJSON_ParseJSON5` and its length/opts variants).
+
 1.7.19 (Sep 9, 2025)
 ======
 Fixes:

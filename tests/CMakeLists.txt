@@ -47,6 +47,8 @@ if(ENABLE_CJSON_TEST)
         parse_array
         parse_object
         parse_value
+        parse_jsonc
+        parse_json5
         print_string
         print_number
         print_array

@@ -286,6 +286,19 @@ static unsigned char get_decimal_point(void)
 #endif
 }
 
+/* JSON5 is a superset of JSONC: comments and trailing commas are always
+ * available when JSON5 support is compiled in. */
+#define CJSON_HAS_JSONC (CJSON_JSONC || CJSON_JSON5)
+
+/* Which syntax the parser accepts. JSONC is JSON plus comments and trailing
+ * commas, JSON5 additionally allows the remaining JavaScript extensions. */
+enum
+{
+    syntax_json = 0,
+    syntax_jsonc = 1,
+    syntax_json5 = 2
+};
+
 typedef struct
 {
     const unsigned char *content;
@@ -293,6 +306,7 @@ typedef struct
     size_t offset;
     size_t depth; /* How deeply nested (in arrays/objects) is the input at the current offset. */
     internal_hooks hooks;
+    unsigned char syntax; /* one of syntax_json, syntax_jsonc or syntax_json5 */
 } parse_buffer;
 
 /* check if the given size is left to read in a given parse buffer (starting with 1) */
@@ -302,6 +316,206 @@ typedef struct
 #define cannot_access_at_index(buffer, index) (!can_access_at_index(buffer, index))
 /* get a pointer to the buffer at the position */
 #define buffer_at_offset(buffer) ((buffer)->content + (buffer)->offset)
+
+/* Store a parsed number in an item, saturating valueint like cJSON always did. */
+static void set_number_value(cJSON * const item, double number)
+{
+    item->valuedouble = number;
+
+    /* (int)NAN is undefined, avoid it for JSON5's NaN */
+    if (isnan(number))
+    {
+        item->valueint = 0;
+    }
+    /* use saturation in case of overflow */
+    else if (number >= INT_MAX)
+    {
+        item->valueint = INT_MAX;
+    }
+    else if (number <= (double)INT_MIN)
+    {
+        item->valueint = INT_MIN;
+    }
+    else
+    {
+        item->valueint = (int)number;
+    }
+
+    item->type = cJSON_Number;
+}
+
+#if CJSON_JSON5
+static int json5_hex_digit(unsigned char c)
+{
+    if ((c >= '0') && (c <= '9'))
+    {
+        return (int)(c - '0');
+    }
+    if ((c >= 'A') && (c <= 'F'))
+    {
+        return (int)(c - 'A') + 10;
+    }
+    if ((c >= 'a') && (c <= 'f'))
+    {
+        return (int)(c - 'a') + 10;
+    }
+    return -1;
+}
+
+/* Parse a JSON5 number: optional sign, hexadecimal integer, leading or
+ * trailing decimal point, Infinity and NaN. Returns the number of bytes
+ * that make up the literal in length. */
+static cJSON_bool parse_json5_number(parse_buffer * const input_buffer, double *number, size_t *length)
+{
+    const unsigned char *content = NULL;
+    size_t remaining = 0;
+    size_t i = 0;
+    cJSON_bool negative = false;
+
+    if ((input_buffer == NULL) || (input_buffer->content == NULL) || (number == NULL) || (length == NULL))
+    {
+        return false;
+    }
+
+    content = buffer_at_offset(input_buffer);
+    remaining = input_buffer->length - input_buffer->offset;
+
+    if (remaining == 0)
+    {
+        return false;
+    }
+
+    if ((content[i] == '+') || (content[i] == '-'))
+    {
+        negative = (content[i] == '-');
+        i++;
+    }
+
+    if (((remaining - i) >= 8) && (strncmp((const char*)content + i, "Infinity", 8) == 0))
+    {
+        *number = negative ? -(double)HUGE_VAL : (double)HUGE_VAL;
+        *length = i + 8;
+        return true;
+    }
+
+    if (((remaining - i) >= 3) && (strncmp((const char*)content + i, "NaN", 3) == 0))
+    {
+        *number = (double)NAN;
+        *length = i + 3;
+        return true;
+    }
+
+    if (((remaining - i) >= 2) && (content[i] == '0') && ((content[i + 1] == 'x') || (content[i + 1] == 'X')))
+    {
+        double value = 0;
+        size_t digits = 0;
+
+        i += 2;
+        while ((i < remaining) && (json5_hex_digit(content[i]) >= 0))
+        {
+            value = (value * 16) + (double)json5_hex_digit(content[i]);
+            i++;
+            digits++;
+        }
+
+        if (digits == 0)
+        {
+            return false;
+        }
+
+        *number = negative ? -value : value;
+        *length = i;
+        return true;
+    }
+
+    {
+        size_t digits_before_point = 0;
+        size_t digits_after_point = 0;
+        size_t digits_start = 0;
+
+        digits_start = i;
+        while ((i < remaining) && (content[i] >= '0') && (content[i] <= '9'))
+        {
+            i++;
+            digits_before_point++;
+        }
+
+        /* JSON5 has no legacy octal literals, leading zeros are invalid */
+        if ((digits_before_point > 1) && (content[digits_start] == '0'))
+        {
+            return false;
+        }
+
+        if ((i < remaining) && (content[i] == '.'))
+        {
+            i++;
+            while ((i < remaining) && (content[i] >= '0') && (content[i] <= '9'))
+            {
+                i++;
+                digits_after_point++;
+            }
+        }
+
+        if ((digits_before_point == 0) && (digits_after_point == 0))
+        {
+            return false;
+        }
+
+        if ((i < remaining) && ((content[i] == 'e') || (content[i] == 'E')))
+        {
+            size_t exponent_start = i;
+            size_t exponent_digits = 0;
+
+            i++;
+            if ((i < remaining) && ((content[i] == '+') || (content[i] == '-')))
+            {
+                i++;
+            }
+            while ((i < remaining) && (content[i] >= '0') && (content[i] <= '9'))
+            {
+                i++;
+                exponent_digits++;
+            }
+            if (exponent_digits == 0)
+            {
+                /* not an exponent after all, leave it for the caller to reject */
+                i = exponent_start;
+            }
+        }
+    }
+
+    {
+        unsigned char decimal_point = get_decimal_point();
+        unsigned char *number_c_string = (unsigned char*)input_buffer->hooks.allocate(i + 1);
+        char *after_end = NULL;
+        size_t k = 0;
+
+        if (number_c_string == NULL)
+        {
+            return false;
+        }
+
+        for (k = 0; k < i; k++)
+        {
+            /* replace '.' with the decimal point of the current locale (for strtod) */
+            number_c_string[k] = (content[k] == '.') ? decimal_point : content[k];
+        }
+        number_c_string[i] = '\0';
+
+        *number = strtod((const char*)number_c_string, &after_end);
+        if (after_end == (char*)number_c_string)
+        {
+            input_buffer->hooks.deallocate(number_c_string);
+            return false;
+        }
+
+        *length = (size_t)(after_end - (char*)number_c_string);
+        input_buffer->hooks.deallocate(number_c_string);
+    }
+
+    return true;
+}
+#endif /* CJSON_JSON5 */
 
 /* Parse the input text to generate a number, and populate the result into item. */
 static cJSON_bool parse_number(cJSON * const item, parse_buffer * const input_buffer)
@@ -318,6 +532,22 @@ static cJSON_bool parse_number(cJSON * const item, parse_buffer * const input_bu
     {
         return false;
     }
+
+#if CJSON_JSON5
+    if (input_buffer->syntax == syntax_json5)
+    {
+        size_t length = 0;
+
+        if (!parse_json5_number(input_buffer, &number, &length))
+        {
+            return false;
+        }
+
+        input_buffer->offset += length;
+        set_number_value(item, number);
+        return true;
+    }
+#endif
 
     /* copy the number into a temporary buffer and replace '.' with the decimal point
      * of the current locale (for strtod)
@@ -383,23 +613,7 @@ loop_end:
         return false; /* parse_error */
     }
 
-    item->valuedouble = number;
-
-    /* use saturation in case of overflow */
-    if (number >= INT_MAX)
-    {
-        item->valueint = INT_MAX;
-    }
-    else if (number <= (double)INT_MIN)
-    {
-        item->valueint = INT_MIN;
-    }
-    else
-    {
-        item->valueint = (int)number;
-    }
-
-    item->type = cJSON_Number;
+    set_number_value(item, number);
 
     input_buffer->offset += (size_t)(after_end - number_c_string);
     /* free the temporary buffer */
@@ -823,13 +1037,18 @@ fail:
 /* Parse the input text into an unescaped cinput, and populate item. */
 static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_buffer)
 {
+    const unsigned char quote = buffer_at_offset(input_buffer)[0];
     const unsigned char *input_pointer = buffer_at_offset(input_buffer) + 1;
     const unsigned char *input_end = buffer_at_offset(input_buffer) + 1;
     unsigned char *output_pointer = NULL;
     unsigned char *output = NULL;
 
     /* not a string */
-    if (buffer_at_offset(input_buffer)[0] != '\"')
+    if ((quote != '\"')
+#if CJSON_JSON5
+        && !((input_buffer->syntax == syntax_json5) && (quote == '\''))
+#endif
+       )
     {
         goto fail;
     }
@@ -838,7 +1057,7 @@ static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_bu
         /* calculate approximate size of the output (overestimate) */
         size_t allocation_length = 0;
         size_t skipped_bytes = 0;
-        while (((size_t)(input_end - input_buffer->content) < input_buffer->length) && (*input_end != '\"'))
+        while (((size_t)(input_end - input_buffer->content) < input_buffer->length) && (*input_end != quote))
         {
             /* is escape sequence */
             if (input_end[0] == '\\')
@@ -853,7 +1072,7 @@ static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_bu
             }
             input_end++;
         }
-        if (((size_t)(input_end - input_buffer->content) >= input_buffer->length) || (*input_end != '\"'))
+        if (((size_t)(input_end - input_buffer->content) >= input_buffer->length) || (*input_end != quote))
         {
             goto fail; /* string ended unexpectedly */
         }
@@ -873,6 +1092,22 @@ static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_bu
     {
         if (*input_pointer != '\\')
         {
+#if CJSON_JSON5
+            if (input_buffer->syntax == syntax_json5)
+            {
+                /* JSON5 strings may not contain unescaped line terminators */
+                if ((*input_pointer == '\n') || (*input_pointer == '\r'))
+                {
+                    goto fail;
+                }
+                if (((input_end - input_pointer) >= 3) && (input_pointer[0] == 0xE2)
+                    && (input_pointer[1] == 0x80)
+                    && ((input_pointer[2] == 0xA8) || (input_pointer[2] == 0xA9)))
+                {
+                    goto fail;
+                }
+            }
+#endif
             *output_pointer++ = *input_pointer++;
         }
         /* escape sequence */
@@ -907,6 +1142,88 @@ static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_bu
                     *output_pointer++ = input_pointer[1];
                     break;
 
+#if CJSON_JSON5
+                case '\'':
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    *output_pointer++ = input_pointer[1];
+                    break;
+                case 'v':
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    *output_pointer++ = '\v';
+                    break;
+                case '0':
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    /* \0 must not be followed by a decimal digit (no octal escapes) */
+                    if (((input_end - input_pointer) >= 3) && (input_pointer[2] >= '0') && (input_pointer[2] <= '9'))
+                    {
+                        goto fail;
+                    }
+                    *output_pointer++ = '\0';
+                    break;
+                case 'x':
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    if ((input_end - input_pointer) < 4)
+                    {
+                        goto fail;
+                    }
+                    {
+                        int high = json5_hex_digit(input_pointer[2]);
+                        int low = json5_hex_digit(input_pointer[3]);
+                        if ((high < 0) || (low < 0))
+                        {
+                            goto fail;
+                        }
+                        *output_pointer++ = (unsigned char)((high << 4) | low);
+                    }
+                    sequence_length = 4;
+                    break;
+                case '\n':
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    /* line continuation */
+                    break;
+                case '\r':
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    /* line continuation, also consume the optional \n */
+                    if (((input_end - input_pointer) >= 3) && (input_pointer[2] == '\n'))
+                    {
+                        sequence_length = 3;
+                    }
+                    break;
+                case 0xE2:
+                    if (input_buffer->syntax != syntax_json5)
+                    {
+                        goto fail;
+                    }
+                    /* U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR */
+                    if (((input_end - input_pointer) >= 4) && (input_pointer[2] == 0x80)
+                        && ((input_pointer[3] == 0xA8) || (input_pointer[3] == 0xA9)))
+                    {
+                        sequence_length = 4;
+                        break;
+                    }
+                    /* any other non-ASCII character may be escaped as well */
+                    *output_pointer++ = input_pointer[1];
+                    break;
+#endif /* CJSON_JSON5 */
+
                 /* UTF-16 literal */
                 case 'u':
                     sequence_length = utf16_literal_to_utf8(input_pointer, input_end, &output_pointer);
@@ -918,6 +1235,14 @@ static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_bu
                     break;
 
                 default:
+#if CJSON_JSON5
+                    /* JSON5 allows escaping any non-digit character, e.g. \a -> a */
+                    if ((input_buffer->syntax == syntax_json5) && ((input_pointer[1] < '0') || (input_pointer[1] > '9')))
+                    {
+                        *output_pointer++ = input_pointer[1];
+                        break;
+                    }
+#endif
                     goto fail;
             }
             input_pointer += sequence_length;
@@ -949,6 +1274,128 @@ fail:
 
     return false;
 }
+
+#if CJSON_JSON5
+static cJSON_bool is_json5_identifier_start(unsigned char c)
+{
+    return ((c >= 'a') && (c <= 'z'))
+        || ((c >= 'A') && (c <= 'Z'))
+        || (c == '_') || (c == '$')
+        || (c >= 0x80); /* any non-ASCII byte, UTF-8 is validated when decoding escapes */
+}
+
+static cJSON_bool is_json5_identifier_part(unsigned char c)
+{
+    return is_json5_identifier_start(c) || ((c >= '0') && (c <= '9'));
+}
+
+/* Parse an ECMAScript IdentifierName as used for JSON5 object keys.
+ * Supports \uXXXX escapes (including surrogate pairs). */
+static cJSON_bool parse_json5_identifier(cJSON * const item, parse_buffer * const input_buffer)
+{
+    const unsigned char *input_pointer = NULL;
+    const unsigned char *input_end = NULL;
+    unsigned char *output = NULL;
+    unsigned char *output_pointer = NULL;
+    size_t raw_length = 0;
+    size_t consumed = 0;
+    cJSON_bool first = true;
+
+    if ((input_buffer == NULL) || (input_buffer->content == NULL))
+    {
+        return false;
+    }
+
+    input_pointer = buffer_at_offset(input_buffer);
+    input_end = input_pointer;
+
+    /* find the raw end of the identifier */
+    while ((size_t)(input_end - input_buffer->content) < input_buffer->length)
+    {
+        if (*input_end == '\\')
+        {
+            size_t remaining = input_buffer->length - (size_t)(input_end - input_buffer->content);
+
+            /* only \uXXXX escapes are valid inside an identifier */
+            if ((remaining < 6) || (input_end[1] != 'u')
+                || (json5_hex_digit(input_end[2]) < 0) || (json5_hex_digit(input_end[3]) < 0)
+                || (json5_hex_digit(input_end[4]) < 0) || (json5_hex_digit(input_end[5]) < 0))
+            {
+                break;
+            }
+            input_end += 6;
+            first = false;
+            continue;
+        }
+
+        if (first ? is_json5_identifier_start(*input_end) : is_json5_identifier_part(*input_end))
+        {
+            first = false;
+            input_end++;
+            continue;
+        }
+        break;
+    }
+
+    raw_length = (size_t)(input_end - input_pointer);
+    if (raw_length == 0)
+    {
+        return false;
+    }
+
+    output = (unsigned char*)input_buffer->hooks.allocate(raw_length + sizeof(""));
+    if (output == NULL)
+    {
+        return false;
+    }
+    output_pointer = output;
+    first = true;
+
+    while (consumed < raw_length)
+    {
+        unsigned char *character_start = output_pointer;
+
+        if (input_pointer[consumed] == '\\')
+        {
+            unsigned char escaped[4];
+            unsigned char *escaped_pointer = escaped;
+            unsigned char sequence_length = utf16_literal_to_utf8(input_pointer + consumed, input_end, &escaped_pointer);
+
+            if (sequence_length == 0)
+            {
+                break;
+            }
+            memcpy(output_pointer, escaped, (size_t)(escaped_pointer - escaped));
+            output_pointer = escaped_pointer - escaped + output_pointer;
+            consumed += sequence_length;
+        }
+        else
+        {
+            *output_pointer++ = input_pointer[consumed++];
+        }
+
+        /* an escape may decode to a character that cannot start or continue an identifier */
+        if (first ? !is_json5_identifier_start(*character_start) : !is_json5_identifier_part(*character_start))
+        {
+            output_pointer = character_start;
+            break;
+        }
+        first = false;
+    }
+
+    if (output_pointer == output)
+    {
+        input_buffer->hooks.deallocate(output);
+        return false;
+    }
+
+    *output_pointer = '\0';
+    item->valuestring = (char*)output;
+    input_buffer->offset += consumed;
+
+    return true;
+}
+#endif /* CJSON_JSON5 */
 
 /* Render the cstring provided to an escaped version that can be printed. */
 static cJSON_bool print_string_ptr(const unsigned char * const input, printbuffer * const output_buffer)
@@ -1086,9 +1533,77 @@ static cJSON_bool print_array(const cJSON * const item, printbuffer * const outp
 static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_buffer);
 static cJSON_bool print_object(const cJSON * const item, printbuffer * const output_buffer);
 
+#if CJSON_JSON5
+/* Returns the byte length of a JSON5 Unicode whitespace sequence at content, or 0. */
+static size_t json5_whitespace_length(const unsigned char *content, size_t remaining)
+{
+    if ((content == NULL) || (remaining == 0))
+    {
+        return 0;
+    }
+
+    if ((remaining >= 2) && (content[0] == 0xC2) && (content[1] == 0xA0))
+    {
+        return 2; /* U+00A0 NO-BREAK SPACE */
+    }
+    if (remaining >= 3)
+    {
+        if ((content[0] == 0xE2) && (content[1] == 0x80))
+        {
+            /* U+2000 to U+200A, U+2028, U+2029, U+202F */
+            if (((content[2] >= 0x80) && (content[2] <= 0x8A))
+                || (content[2] == 0xA8) || (content[2] == 0xA9) || (content[2] == 0xAF))
+            {
+                return 3;
+            }
+        }
+        if ((content[0] == 0xE2) && (content[1] == 0x81) && (content[2] == 0x9F))
+        {
+            return 3; /* U+205F MEDIUM MATHEMATICAL SPACE */
+        }
+        if ((content[0] == 0xE3) && (content[1] == 0x80) && (content[2] == 0x80))
+        {
+            return 3; /* U+3000 IDEOGRAPHIC SPACE */
+        }
+        if ((content[0] == 0xE1) && (content[1] == 0x9A) && (content[2] == 0x80))
+        {
+            return 3; /* U+1680 OGHAM SPACE MARK */
+        }
+        if ((content[0] == 0xEF) && (content[1] == 0xBB) && (content[2] == 0xBF))
+        {
+            return 3; /* U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM) */
+        }
+    }
+
+    return 0;
+}
+#endif /* CJSON_JSON5 */
+
+#if CJSON_HAS_JSONC
+/* Returns true if the buffer starts with a line terminator, which ends a
+ * `//` comment. Covers CR, LF, U+2028 and U+2029. */
+static cJSON_bool is_line_terminator(const unsigned char *content, size_t remaining)
+{
+    if (remaining == 0)
+    {
+        return false;
+    }
+    if ((content[0] == '\n') || (content[0] == '\r'))
+    {
+        return true;
+    }
+    return (remaining >= 3) && (content[0] == 0xE2) && (content[1] == 0x80)
+        && ((content[2] == 0xA8) || (content[2] == 0xA9));
+}
+#endif /* CJSON_HAS_JSONC */
+
 /* Utility to jump whitespace and cr/lf */
 static parse_buffer *buffer_skip_whitespace(parse_buffer * const buffer)
 {
+#if CJSON_HAS_JSONC
+    cJSON_bool unterminated_comment = false;
+#endif
+
     if ((buffer == NULL) || (buffer->content == NULL))
     {
         return NULL;
@@ -1099,15 +1614,82 @@ static parse_buffer *buffer_skip_whitespace(parse_buffer * const buffer)
         return buffer;
     }
 
-    while (can_access_at_index(buffer, 0) && (buffer_at_offset(buffer)[0] <= 32))
+    while (can_access_at_index(buffer, 0))
     {
-       buffer->offset++;
+        const unsigned char *current = buffer_at_offset(buffer);
+
+        if (current[0] <= 32)
+        {
+            buffer->offset++;
+            continue;
+        }
+
+#if CJSON_HAS_JSONC
+        if (buffer->syntax != syntax_json)
+        {
+#if CJSON_JSON5
+            size_t whitespace_length = json5_whitespace_length(current, buffer->length - buffer->offset);
+            if (whitespace_length > 0)
+            {
+                buffer->offset += whitespace_length;
+                continue;
+            }
+#endif /* CJSON_JSON5 */
+
+            /* comments are treated as whitespace */
+            if ((current[0] == '/') && can_access_at_index(buffer, 1))
+            {
+                if (current[1] == '/')
+                {
+                    buffer->offset += 2;
+                    while (can_access_at_index(buffer, 0)
+                           && !is_line_terminator(buffer_at_offset(buffer), buffer->length - buffer->offset))
+                    {
+                        buffer->offset++;
+                    }
+                    continue;
+                }
+                if (current[1] == '*')
+                {
+                    cJSON_bool terminated = false;
+
+                    buffer->offset += 2;
+                    while (can_access_at_index(buffer, 1))
+                    {
+                        if ((buffer_at_offset(buffer)[0] == '*') && (buffer_at_offset(buffer)[1] == '/'))
+                        {
+                            buffer->offset += 2;
+                            terminated = true;
+                            break;
+                        }
+                        buffer->offset++;
+                    }
+                    if (!terminated)
+                    {
+                        /* unterminated block comment */
+                        buffer->offset = buffer->length;
+                        unterminated_comment = true;
+                    }
+                    continue;
+                }
+            }
+        }
+#endif /* CJSON_HAS_JSONC */
+
+        break;
     }
 
+#if CJSON_HAS_JSONC
+    if ((buffer->offset == buffer->length) && !unterminated_comment)
+    {
+        buffer->offset--;
+    }
+#else
     if (buffer->offset == buffer->length)
     {
         buffer->offset--;
     }
+#endif
 
     return buffer;
 }
@@ -1144,9 +1726,9 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithOpts(const char *value, const char **return
 }
 
 /* Parse an object - create a new root, and populate. */
-CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated)
+static cJSON *parse_with_length_opts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated, unsigned char syntax)
 {
-    parse_buffer buffer = { 0, 0, 0, 0, { 0, 0, 0 } };
+    parse_buffer buffer = { 0, 0, 0, 0, { 0, 0, 0 }, 0 };
     cJSON *item = NULL;
 
     /* reset error position */
@@ -1162,6 +1744,7 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer
     buffer.length = buffer_length;
     buffer.offset = 0;
     buffer.hooks = global_hooks;
+    buffer.syntax = syntax;
 
     item = cJSON_New_Item(&global_hooks);
     if (item == NULL) /* memory fail */
@@ -1222,6 +1805,73 @@ fail:
 
     return NULL;
 }
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated)
+{
+    return parse_with_length_opts(value, buffer_length, return_parse_end, require_null_terminated, syntax_json);
+}
+
+#if CJSON_JSONC
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated)
+{
+    return parse_with_length_opts(value, buffer_length, return_parse_end, require_null_terminated, syntax_jsonc);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated)
+{
+    size_t buffer_length;
+
+    if (NULL == value)
+    {
+        return NULL;
+    }
+
+    buffer_length = strlen(value) + sizeof("");
+
+    return parse_with_length_opts(value, buffer_length, return_parse_end, require_null_terminated, syntax_jsonc);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONC(const char *value)
+{
+    return cJSON_ParseJSONCWithOpts(value, 0, 0);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithLength(const char *value, size_t buffer_length)
+{
+    return cJSON_ParseJSONCWithLengthOpts(value, buffer_length, 0, 0);
+}
+#endif /* CJSON_JSONC */
+
+#if CJSON_JSON5
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated)
+{
+    return parse_with_length_opts(value, buffer_length, return_parse_end, require_null_terminated, syntax_json5);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated)
+{
+    size_t buffer_length;
+
+    if (NULL == value)
+    {
+        return NULL;
+    }
+
+    buffer_length = strlen(value) + sizeof("");
+
+    return parse_with_length_opts(value, buffer_length, return_parse_end, require_null_terminated, syntax_json5);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5(const char *value)
+{
+    return cJSON_ParseJSON5WithOpts(value, 0, 0);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithLength(const char *value, size_t buffer_length)
+{
+    return cJSON_ParseJSON5WithLengthOpts(value, buffer_length, 0, 0);
+}
+#endif /* CJSON_JSON5 */
 
 /* Default options for cJSON_Parse */
 CJSON_PUBLIC(cJSON *) cJSON_Parse(const char *value)
@@ -1400,10 +2050,33 @@ static cJSON_bool parse_value(cJSON * const item, parse_buffer * const input_buf
     {
         return parse_string(item, input_buffer);
     }
-    /* number */
-    if (can_access_at_index(input_buffer, 0) && ((buffer_at_offset(input_buffer)[0] == '-') || ((buffer_at_offset(input_buffer)[0] >= '0') && (buffer_at_offset(input_buffer)[0] <= '9'))))
+#if CJSON_JSON5
+    if ((input_buffer->syntax == syntax_json5) && can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == '\''))
     {
-        return parse_number(item, input_buffer);
+        return parse_string(item, input_buffer);
+    }
+#endif
+    /* number */
+    if (can_access_at_index(input_buffer, 0))
+    {
+        cJSON_bool is_number_start = ((buffer_at_offset(input_buffer)[0] == '-') || ((buffer_at_offset(input_buffer)[0] >= '0') && (buffer_at_offset(input_buffer)[0] <= '9')));
+
+#if CJSON_JSON5
+        if (input_buffer->syntax == syntax_json5)
+        {
+            unsigned char first = buffer_at_offset(input_buffer)[0];
+
+            is_number_start = is_number_start
+                || (first == '+') || (first == '.')
+                || ((first == 'I') && can_read(input_buffer, 8) && (strncmp((const char*)buffer_at_offset(input_buffer), "Infinity", 8) == 0))
+                || ((first == 'N') && can_read(input_buffer, 3) && (strncmp((const char*)buffer_at_offset(input_buffer), "NaN", 3) == 0));
+        }
+#endif
+
+        if (is_number_start)
+        {
+            return parse_number(item, input_buffer);
+        }
     }
     /* array */
     if (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == '['))
@@ -1522,14 +2195,11 @@ static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buf
     /* check if we skipped to the end of the buffer */
     if (cannot_access_at_index(input_buffer, 0))
     {
-        input_buffer->offset--;
         goto fail;
     }
 
-    /* step back to character in front of the first element */
-    input_buffer->offset--;
     /* loop through the comma separated array elements */
-    do
+    while (true)
     {
         /* allocate next item */
         cJSON *new_item = cJSON_New_Item(&(input_buffer->hooks));
@@ -1553,15 +2223,27 @@ static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buf
         }
 
         /* parse next value */
-        input_buffer->offset++;
-        buffer_skip_whitespace(input_buffer);
         if (!parse_value(current_item, input_buffer))
         {
             goto fail; /* failed to parse value */
         }
         buffer_skip_whitespace(input_buffer);
+
+        if (cannot_access_at_index(input_buffer, 0) || (buffer_at_offset(input_buffer)[0] != ','))
+        {
+            break;
+        }
+
+        input_buffer->offset++;
+        buffer_skip_whitespace(input_buffer);
+#if CJSON_HAS_JSONC
+        if ((input_buffer->syntax != syntax_json) && can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == ']'))
+        {
+            /* trailing comma */
+            break;
+        }
+#endif
     }
-    while (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == ','));
 
     if (cannot_access_at_index(input_buffer, 0) || buffer_at_offset(input_buffer)[0] != ']')
     {
@@ -1685,14 +2367,11 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
     /* check if we skipped to the end of the buffer */
     if (cannot_access_at_index(input_buffer, 0))
     {
-        input_buffer->offset--;
         goto fail;
     }
 
-    /* step back to character in front of the first element */
-    input_buffer->offset--;
-    /* loop through the comma separated array elements */
-    do
+    /* loop through the comma separated object members */
+    while (true)
     {
         /* allocate next item */
         cJSON *new_item = cJSON_New_Item(&(input_buffer->hooks));
@@ -1715,15 +2394,26 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
             current_item = new_item;
         }
 
-        if (cannot_access_at_index(input_buffer, 1))
-        {
-            goto fail; /* nothing comes after the comma */
-        }
-
         /* parse the name of the child */
-        input_buffer->offset++;
-        buffer_skip_whitespace(input_buffer);
-        if (!parse_string(current_item, input_buffer))
+        if (can_access_at_index(input_buffer, 0)
+            && ((buffer_at_offset(input_buffer)[0] == '\"')
+#if CJSON_JSON5
+                || ((input_buffer->syntax == syntax_json5) && (buffer_at_offset(input_buffer)[0] == '\''))
+#endif
+               ))
+        {
+            if (!parse_string(current_item, input_buffer))
+            {
+                goto fail; /* failed to parse name */
+            }
+        }
+#if CJSON_JSON5
+        else if ((input_buffer->syntax == syntax_json5) && parse_json5_identifier(current_item, input_buffer))
+        {
+            /* parsed an unquoted name */
+        }
+#endif
+        else
         {
             goto fail; /* failed to parse name */
         }
@@ -1746,8 +2436,22 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
             goto fail; /* failed to parse value */
         }
         buffer_skip_whitespace(input_buffer);
+
+        if (cannot_access_at_index(input_buffer, 0) || (buffer_at_offset(input_buffer)[0] != ','))
+        {
+            break;
+        }
+
+        input_buffer->offset++;
+        buffer_skip_whitespace(input_buffer);
+#if CJSON_HAS_JSONC
+        if ((input_buffer->syntax != syntax_json) && can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == '}'))
+        {
+            /* trailing comma */
+            break;
+        }
+#endif
     }
-    while (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == ','));
 
     if (cannot_access_at_index(input_buffer, 0) || (buffer_at_offset(input_buffer)[0] != '}'))
     {

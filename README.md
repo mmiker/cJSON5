@@ -19,6 +19,8 @@ Ultralightweight JSON parser in ANSI C.
     * [Arrays](#arrays)
     * [Objects](#objects)
   * [Parsing JSON](#parsing-json)
+  * [Parsing JSONC](#parsing-jsonc)
+  * [Parsing JSON5](#parsing-json5)
   * [Printing JSON](#printing-json)
   * [Example](#example)
     * [Printing](#printing)
@@ -304,6 +306,66 @@ If you want more options, use `cJSON_ParseWithOpts(const char *value, const char
 `return_parse_end` returns a pointer to the end of the JSON in the input string or the position that an error occurs at (thereby replacing `cJSON_GetErrorPtr` in a thread safe way). `require_null_terminated`, if set to `1` will make it an error if the input string contains data after the JSON.
 
 If you want more options giving buffer length, use `cJSON_ParseWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated)`.
+
+### Parsing JSONC
+
+[JSONC](https://code.visualstudio.com/docs/languages/json#_json-with-comments) is JSON with comments and trailing commas, the format used by many configuration files such as `settings.json` or `tsconfig.json`. cJSON ships with an optional JSONC parser that is much smaller than the full JSON5 parser:
+
+```c
+cJSON *json = cJSON_ParseJSONC(string);
+```
+
+The same length and option variants are available:
+
+```c
+cJSON *a = cJSON_ParseJSONCWithLength(string, buffer_length);
+cJSON *b = cJSON_ParseJSONCWithOpts(string, &parse_end, require_null_terminated);
+cJSON *c = cJSON_ParseJSONCWithLengthOpts(string, buffer_length, &parse_end, require_null_terminated);
+```
+
+In addition to all of JSON, the JSONC parser supports only:
+
+* line (`//`) and block (`/* ... */`) comments
+* trailing commas in arrays and objects
+
+Everything else is parsed exactly like `cJSON_Parse`, so a JSONC document also accepts everything the regular parser accepts: object keys and strings must be double quoted, and `Infinity`, `NaN`, hexadecimal numbers and single quoted strings are rejected.
+
+JSONC support is enabled by default. Define `CJSON_JSONC` to `0` to remove the JSONC parser and the `cJSON_ParseJSONC` API. If `CJSON_JSON5` is enabled, the JSONC syntax remains available through the JSON5 parser regardless of `CJSON_JSONC`.
+
+### Parsing JSON5
+
+cJSON also ships with an optional [JSON5](https://json5.org/) parser. JSON5 is a superset of JSON and of JSONC, so every valid JSON or JSONC document is also valid JSON5. The regular `cJSON_Parse` family always remains strict JSON; use the `cJSON_ParseJSON5` family to enable the JSON5 extensions:
+
+```c
+cJSON *json = cJSON_ParseJSON5(string);
+```
+
+The same length and option variants are available:
+
+```c
+cJSON *a = cJSON_ParseJSON5WithLength(string, buffer_length);
+cJSON *b = cJSON_ParseJSON5WithOpts(string, &parse_end, require_null_terminated);
+cJSON *c = cJSON_ParseJSON5WithLengthOpts(string, buffer_length, &parse_end, require_null_terminated);
+```
+
+The result is a normal cJSON tree and can be used with all other cJSON functions. JSON5 comments are not preserved, and `cJSON_Print` always produces standard JSON.
+
+As with `cJSON_Parse`, characters after the parsed value are ignored by default. Pass `require_null_terminated = 1` to `cJSON_ParseJSON5WithOpts` or `cJSON_ParseJSON5WithLengthOpts` if the whole input must be a single JSON5 document.
+
+In addition to all of JSON, the JSON5 parser supports:
+
+* line (`//`) and block (`/* ... */`) comments
+* trailing commas in arrays and objects
+* unquoted object keys, including `$`, `_`, non-ASCII characters and `\uXXXX` escapes
+* single quoted strings
+* additional escapes: `\'`, `\"`, `\v`, `\0`, `\xHH` and escaped line breaks
+* hexadecimal integers, leading or trailing decimal points and explicit `+` signs (`0x1F`, `.5`, `5.`, `+1`)
+* `Infinity`, `-Infinity`, `NaN` and `-NaN`
+* Unicode whitespace
+
+JSON5 support is enabled by default. Define `CJSON_JSON5` to `0` when compiling `cJSON.c` to remove the JSON5 parser and the `cJSON_ParseJSON5` API, for example `cc -DCJSON_JSON5=0 ...`.
+
+Note that JSON5 object keys that contain a NUL character are truncated just like `\u0000` escapes in JSON strings, because cJSON stores strings as zero terminated C strings.
 
 ### Printing JSON
 

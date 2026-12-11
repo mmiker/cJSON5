@@ -143,6 +143,23 @@ typedef int cJSON_bool;
 #define CJSON_CIRCULAR_LIMIT 10000
 #endif
 
+/* Enables JSONC parsing support (JSON with comments and trailing commas).
+ * The regular cJSON_Parse family always stays strict JSON.
+ * JSONC is a strict subset of JSON5, so enabling JSON5 always provides the
+ * JSONC syntax internally as well.
+ * Set to 0 to remove the JSONC parser and the cJSON_ParseJSONC API. */
+#ifndef CJSON_JSONC
+#define CJSON_JSONC 1
+#endif
+
+/* Enables JSON5 parsing support (comments, trailing commas, unquoted keys,
+ * single quoted strings, hexadecimal numbers, Infinity and NaN).
+ * The regular cJSON_Parse family always stays strict JSON.
+ * Set to 0 to remove the JSON5 parser and the cJSON_ParseJSON5 API. */
+#ifndef CJSON_JSON5
+#define CJSON_JSON5 1
+#endif
+
 /* returns the version of cJSON as a string */
 CJSON_PUBLIC(const char*) cJSON_Version(void);
 
@@ -157,6 +174,26 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithLength(const char *value, size_t buffer_len
 /* If you supply a ptr in return_parse_end and parsing fails, then return_parse_end will contain a pointer to the error so will match cJSON_GetErrorPtr(). */
 CJSON_PUBLIC(cJSON *) cJSON_ParseWithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated);
 CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated);
+
+#if CJSON_JSONC
+/* Parse JSONC, i.e. JSON with line and block comments and trailing commas.
+ * This is the format used by many configuration files.
+ * The resulting tree can be used and printed exactly like the result of
+ * cJSON_Parse. Comments are not preserved. */
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONC(const char *value);
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithLength(const char *value, size_t buffer_length);
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated);
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated);
+#endif
+
+#if CJSON_JSON5
+/* Parse JSON5, a superset of JSON. The resulting tree can be used and printed
+ * exactly like the result of cJSON_Parse. JSON5 comments are not preserved. */
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5(const char *value);
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithLength(const char *value, size_t buffer_length);
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated);
+CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated);
+#endif
 
 /* Render a cJSON entity to text for transfer/storage. */
 CJSON_PUBLIC(char *) cJSON_Print(const cJSON *item);
