@@ -2,6 +2,8 @@
 
 Ultralightweight JSON parser in ANSI C.
 
+中文说明：[readme_cn.md](readme_cn.md)
+
 ## Table of contents
 * [Changes in this fork](#changes-in-this-fork)
 * [License](#license)
