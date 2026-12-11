@@ -3,6 +3,7 @@
 Ultralightweight JSON parser in ANSI C.
 
 ## Table of contents
+* [Changes in this fork](#changes-in-this-fork)
 * [License](#license)
 * [Usage](#usage)
   * [Welcome to cJSON](#welcome-to-cjson)
@@ -35,6 +36,26 @@ Ultralightweight JSON parser in ANSI C.
     * [Case Sensitivity](#case-sensitivity)
     * [Duplicate Object Members](#duplicate-object-members)
   * [Enjoy cJSON!](#enjoy-cjson)
+
+## Changes in this fork
+
+This fork builds on cJSON 1.7.19 and adds two optional, compile-time selectable parsers on top of the unchanged strict JSON API:
+
+* **JSONC** (`CJSON_JSONC`, enabled by default) — JSON with `//` and `/* ... */` comments and trailing commas, exposed through `cJSON_ParseJSONC`, `cJSON_ParseJSONCWithLength`, `cJSON_ParseJSONCWithOpts` and `cJSON_ParseJSONCWithLengthOpts`. See [Parsing JSONC](#parsing-jsonc).
+* **JSON5** (`CJSON_JSON5`, enabled by default) — a superset of JSON and JSONC that additionally accepts unquoted keys, single quoted strings, hexadecimal numbers, `Infinity`, `NaN` and the remaining JSON5 escapes, exposed through `cJSON_ParseJSON5` and its length/opts variants. See [Parsing JSON5](#parsing-json5).
+
+The regular `cJSON_Parse` family always stays strict JSON, no matter which parsers are compiled in. Both extensions can be disabled independently; when `CJSON_JSON5` is enabled the JSONC syntax stays available through the JSON5 parser even if `CJSON_JSONC` is `0`.
+
+Measured code size on Cortex-M4 with `arm-none-eabi-gcc -Os` (raw `cJSON.o`, `.text`, relative to upstream cJSON 1.7.19):
+
+| Configuration | `.text` | Delta |
+|---|---:|---:|
+| strict JSON only (`CJSON_JSONC=0`, `CJSON_JSON5=0`) | 6 879 B | +10 B |
+| JSONC only (`CJSON_JSON5=0`) | 7 155 B | +286 B |
+| JSON5 only (`CJSON_JSONC=0`) | 8 822 B | +1 953 B |
+| both (default) | 8 890 B | +2 021 B |
+
+Comments and trailing commas cost about 286 bytes, while full JSON5 costs about 1.9 KB, so embedded targets that only need configuration-file syntax should keep JSONC and disable JSON5. See [JSONC-REPORT.md](JSONC-REPORT.md) for the full measurements, stack usage and conformance results.
 
 ## License
 
