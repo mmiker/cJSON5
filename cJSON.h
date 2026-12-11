@@ -99,6 +99,9 @@ then using the CJSON_API_VISIBILITY flag to "export" the same symbols the way CJ
 #define cJSON_IsReference 256
 #define cJSON_StringIsConst 512
 
+/* Opaque comment list attached to a cJSON item. */
+struct cJSON_Comment;
+
 /* The cJSON structure: */
 typedef struct cJSON
 {
@@ -120,6 +123,10 @@ typedef struct cJSON
 
     /* The item's name string, if this item is the child of, or is in the list of subitems of an object. */
     char *string;
+
+    /* Comments attached to this item (JSONC/JSON5 round trip or the comment
+     * creation APIs). NULL when there are none. */
+    struct cJSON_Comment *comments;
 } cJSON;
 
 typedef struct cJSON_Hooks
@@ -160,6 +167,16 @@ typedef int cJSON_bool;
 #define CJSON_JSON5 1
 #endif
 
+/* Enables comment handling: the JSONC/JSON5 parsers keep the comments they
+ * read and the formatted printer writes them out again, and the
+ * cJSON_AddComment* functions can attach comments to items manually.
+ * cJSON_PrintUnformatted never writes comments.
+ * Enabled by default when JSONC or JSON5 support is compiled in.
+ * Set to 0 to remove all comment handling. */
+#ifndef CJSON_COMMENTS
+#define CJSON_COMMENTS (CJSON_JSONC || CJSON_JSON5)
+#endif
+
 /* returns the version of cJSON as a string */
 CJSON_PUBLIC(const char*) cJSON_Version(void);
 
@@ -179,7 +196,8 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer
 /* Parse JSONC, i.e. JSON with line and block comments and trailing commas.
  * This is the format used by many configuration files.
  * The resulting tree can be used and printed exactly like the result of
- * cJSON_Parse. Comments are not preserved. */
+ * cJSON_Parse. When CJSON_COMMENTS is enabled the comments are kept and
+ * written again by the formatted printers. */
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSONC(const char *value);
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithLength(const char *value, size_t buffer_length);
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated);
@@ -188,11 +206,26 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseJSONCWithLengthOpts(const char *value, size_t b
 
 #if CJSON_JSON5
 /* Parse JSON5, a superset of JSON. The resulting tree can be used and printed
- * exactly like the result of cJSON_Parse. JSON5 comments are not preserved. */
+ * exactly like the result of cJSON_Parse. When CJSON_COMMENTS is enabled the
+ * comments are kept and written again by the formatted printers. */
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5(const char *value);
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithLength(const char *value, size_t buffer_length);
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated);
 CJSON_PUBLIC(cJSON *) cJSON_ParseJSON5WithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated);
+#endif
+
+#if CJSON_COMMENTS
+/* Attach a comment to an item. `comment` is either a complete comment
+ * including its delimiters (line or block) or plain text, which is turned into
+ * a line comment. Comments are written by the formatted printers (cJSON_Print,
+ * cJSON_PrintBuffered with fmt set and cJSON_PrintPreallocated with format
+ * set); cJSON_PrintUnformatted never writes them.
+ * cJSON_AddCommentBefore puts the comment in front of the item,
+ * cJSON_AddCommentAfter behind it and cJSON_AddCommentInside at the end of an
+ * array or object. */
+CJSON_PUBLIC(cJSON_bool) cJSON_AddCommentBefore(cJSON *item, const char *comment);
+CJSON_PUBLIC(cJSON_bool) cJSON_AddCommentAfter(cJSON *item, const char *comment);
+CJSON_PUBLIC(cJSON_bool) cJSON_AddCommentInside(cJSON *item, const char *comment);
 #endif
 
 /* Render a cJSON entity to text for transfer/storage. */

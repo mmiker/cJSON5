@@ -249,6 +249,105 @@ static cJSON *cJSON_New_Item(const internal_hooks * const hooks)
     return node;
 }
 
+#if CJSON_COMMENTS
+/* A comment kept for round-tripping JSONC/JSON5 input or added through the
+ * comment APIs. The text still contains its delimiters. */
+struct cJSON_Comment
+{
+    struct cJSON_Comment *next;
+    char *text;
+    unsigned char placement; /* one of the comment_* values below */
+};
+
+enum
+{
+    comment_before = 0,
+    comment_after = 1,
+    comment_inside = 2
+};
+
+/* Free a list of comments. */
+static void free_comment_list(struct cJSON_Comment *comment)
+{
+    while (comment != NULL)
+    {
+        struct cJSON_Comment *next = comment->next;
+        if (comment->text != NULL)
+        {
+            global_hooks.deallocate(comment->text);
+        }
+        global_hooks.deallocate(comment);
+        comment = next;
+    }
+}
+
+/* Append a comment to a list, taking ownership of text. */
+static cJSON_bool append_comment(struct cJSON_Comment **list, char *text, unsigned char placement)
+{
+    struct cJSON_Comment *comment = NULL;
+    struct cJSON_Comment *tail = NULL;
+
+    if ((list == NULL) || (text == NULL))
+    {
+        return false;
+    }
+
+    comment = (struct cJSON_Comment*)global_hooks.allocate(sizeof(struct cJSON_Comment));
+    if (comment == NULL)
+    {
+        return false;
+    }
+
+    comment->next = NULL;
+    comment->text = text;
+    comment->placement = placement;
+
+    if (*list == NULL)
+    {
+        *list = comment;
+        return true;
+    }
+
+    tail = *list;
+    while (tail->next != NULL)
+    {
+        tail = tail->next;
+    }
+    tail->next = comment;
+
+    return true;
+}
+
+/* Copy a list of comments. */
+static struct cJSON_Comment *duplicate_comment_list(const struct cJSON_Comment *comment)
+{
+    struct cJSON_Comment *result = NULL;
+
+    while (comment != NULL)
+    {
+        size_t length = strlen(comment->text);
+        char *text = (char*)global_hooks.allocate(length + 1);
+
+        if (text == NULL)
+        {
+            free_comment_list(result);
+            return NULL;
+        }
+        memcpy(text, comment->text, length + 1);
+
+        if (!append_comment(&result, text, comment->placement))
+        {
+            global_hooks.deallocate(text);
+            free_comment_list(result);
+            return NULL;
+        }
+        comment = comment->next;
+    }
+
+    return result;
+}
+#endif /* CJSON_COMMENTS */
+
 /* Delete a cJSON structure. */
 CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
 {
@@ -270,6 +369,13 @@ CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
             global_hooks.deallocate(item->string);
             item->string = NULL;
         }
+#if CJSON_COMMENTS
+        if (item->comments != NULL)
+        {
+            free_comment_list(item->comments);
+            item->comments = NULL;
+        }
+#endif
         global_hooks.deallocate(item);
         item = next;
     }
@@ -307,6 +413,9 @@ typedef struct
     size_t depth; /* How deeply nested (in arrays/objects) is the input at the current offset. */
     internal_hooks hooks;
     unsigned char syntax; /* one of syntax_json, syntax_jsonc or syntax_json5 */
+#if CJSON_COMMENTS
+    struct cJSON_Comment *pending_comments; /* comments read but not attached to an item yet */
+#endif
 } parse_buffer;
 
 /* check if the given size is left to read in a given parse buffer (starting with 1) */
@@ -316,6 +425,74 @@ typedef struct
 #define cannot_access_at_index(buffer, index) (!can_access_at_index(buffer, index))
 /* get a pointer to the buffer at the position */
 #define buffer_at_offset(buffer) ((buffer)->content + (buffer)->offset)
+
+#if CJSON_COMMENTS
+/* Remember a comment that buffer_skip_whitespace just skipped. */
+static void capture_comment(parse_buffer * const buffer, size_t start, size_t end)
+{
+    size_t length = end - start;
+    char *text = NULL;
+
+    if ((buffer == NULL) || (length == 0))
+    {
+        return;
+    }
+
+    text = (char*)global_hooks.allocate(length + 1);
+    if (text == NULL)
+    {
+        /* comments are optional, drop this one instead of failing the parse */
+        return;
+    }
+
+    memcpy(text, buffer->content + start, length);
+    text[length] = '\0';
+
+    if (!append_comment(&buffer->pending_comments, text, comment_before))
+    {
+        global_hooks.deallocate(text);
+    }
+}
+
+/* Move the comments collected by buffer_skip_whitespace to an item. */
+static void take_pending_comments(parse_buffer * const buffer, cJSON * const item, unsigned char placement)
+{
+    struct cJSON_Comment *comment = NULL;
+    struct cJSON_Comment *tail = NULL;
+
+    if ((buffer == NULL) || (item == NULL) || (buffer->pending_comments == NULL))
+    {
+        return;
+    }
+
+    comment = buffer->pending_comments;
+    buffer->pending_comments = NULL;
+
+    tail = comment;
+    while (tail != NULL)
+    {
+        tail->placement = placement;
+        if (tail->next == NULL)
+        {
+            break;
+        }
+        tail = tail->next;
+    }
+
+    if (item->comments == NULL)
+    {
+        item->comments = comment;
+        return;
+    }
+
+    tail = item->comments;
+    while (tail->next != NULL)
+    {
+        tail = tail->next;
+    }
+    tail->next = comment;
+}
+#endif /* CJSON_COMMENTS */
 
 /* Store a parsed number in an item, saturating valueint like cJSON always did. */
 static void set_number_value(cJSON * const item, double number)
@@ -798,6 +975,205 @@ static void update_offset(printbuffer * const buffer)
 
     buffer->offset += strlen((const char*)buffer_pointer);
 }
+
+#if CJSON_COMMENTS
+/* Write comment text into the output buffer. */
+static cJSON_bool print_comment_text(const char *text, printbuffer * const output_buffer)
+{
+    size_t length = 0;
+    unsigned char *output = NULL;
+
+    if ((text == NULL) || (output_buffer == NULL))
+    {
+        return false;
+    }
+
+    length = strlen(text);
+    output = ensure(output_buffer, length + 1);
+    if (output == NULL)
+    {
+        return false;
+    }
+    memcpy(output, text, length + 1);
+    output_buffer->offset += length;
+
+    return true;
+}
+
+/* A line comment has to end before anything else can follow on that line. */
+static cJSON_bool comment_is_line(const char *text)
+{
+    return (text != NULL) && (text[0] == '/') && (text[1] == '/');
+}
+
+/* Write the "before" comments of an item. When on_separate_lines is set each
+ * comment gets its own line indented to the current print depth, which is how
+ * object members are formatted. */
+static cJSON_bool print_comments_before(const struct cJSON_Comment *comment, printbuffer * const output_buffer, cJSON_bool on_separate_lines)
+{
+    while (comment != NULL)
+    {
+        if (comment->placement == comment_before)
+        {
+            unsigned char *output = NULL;
+            size_t i = 0;
+
+            if (!print_comment_text(comment->text, output_buffer))
+            {
+                return false;
+            }
+
+            if (on_separate_lines)
+            {
+                output = ensure(output_buffer, output_buffer->depth + 2);
+                if (output == NULL)
+                {
+                    return false;
+                }
+                *output++ = '\n';
+                for (i = 0; i < output_buffer->depth; i++)
+                {
+                    *output++ = '\t';
+                }
+                *output = '\0';
+                output_buffer->offset += output_buffer->depth + 1;
+            }
+            else if (comment_is_line(comment->text))
+            {
+                output = ensure(output_buffer, 2);
+                if (output == NULL)
+                {
+                    return false;
+                }
+                *output++ = '\n';
+                *output = '\0';
+                output_buffer->offset++;
+            }
+            else
+            {
+                output = ensure(output_buffer, 2);
+                if (output == NULL)
+                {
+                    return false;
+                }
+                *output++ = ' ';
+                *output = '\0';
+                output_buffer->offset++;
+            }
+        }
+        comment = comment->next;
+    }
+
+    return true;
+}
+
+/* Write the "after" comments of an item. newline is set when a line comment
+ * already terminated the line. */
+static cJSON_bool print_comments_after(const struct cJSON_Comment *comment, printbuffer * const output_buffer, cJSON_bool *newline)
+{
+    if (newline != NULL)
+    {
+        *newline = false;
+    }
+
+    while (comment != NULL)
+    {
+        if (comment->placement == comment_after)
+        {
+            unsigned char *output = ensure(output_buffer, 2);
+            if (output == NULL)
+            {
+                return false;
+            }
+            *output++ = ' ';
+            *output = '\0';
+            output_buffer->offset++;
+
+            if (!print_comment_text(comment->text, output_buffer))
+            {
+                return false;
+            }
+
+            if (comment_is_line(comment->text))
+            {
+                output = ensure(output_buffer, 2);
+                if (output == NULL)
+                {
+                    return false;
+                }
+                *output++ = '\n';
+                *output = '\0';
+                output_buffer->offset++;
+                if (newline != NULL)
+                {
+                    *newline = true;
+                }
+            }
+        }
+        comment = comment->next;
+    }
+
+    return true;
+}
+
+/* Write the comments with the given placement at the end of an array or
+ * object. indent selects object style (one indented line per comment) instead
+ * of array style (inline before the closing bracket). */
+static cJSON_bool print_comments_inside(const struct cJSON_Comment *comment, printbuffer * const output_buffer, cJSON_bool indent, unsigned char placement)
+{
+    while (comment != NULL)
+    {
+        if (comment->placement == placement)
+        {
+            unsigned char *output = NULL;
+            size_t i = 0;
+
+            if (indent)
+            {
+                output = ensure(output_buffer, output_buffer->depth + 1);
+                if (output == NULL)
+                {
+                    return false;
+                }
+                for (i = 0; i < output_buffer->depth; i++)
+                {
+                    *output++ = '\t';
+                }
+                *output = '\0';
+                output_buffer->offset += output_buffer->depth;
+            }
+            else
+            {
+                output = ensure(output_buffer, 2);
+                if (output == NULL)
+                {
+                    return false;
+                }
+                *output++ = ' ';
+                *output = '\0';
+                output_buffer->offset++;
+            }
+
+            if (!print_comment_text(comment->text, output_buffer))
+            {
+                return false;
+            }
+
+            output = ensure(output_buffer, 2);
+            if (output == NULL)
+            {
+                return false;
+            }
+            *output++ = '\n';
+            *output = '\0';
+            output_buffer->offset++;
+        }
+        comment = comment->next;
+    }
+
+    return true;
+}
+#endif /* CJSON_COMMENTS */
 
 /* securely comparison of floating-point variables */
 static cJSON_bool compare_double(double a, double b)
@@ -1527,7 +1903,12 @@ static cJSON_bool print_string(const cJSON * const item, printbuffer * const p)
 
 /* Predeclare these prototypes. */
 static cJSON_bool parse_value(cJSON * const item, parse_buffer * const input_buffer);
+static cJSON_bool print_value_internal(const cJSON * const item, printbuffer * const output_buffer);
+#if CJSON_COMMENTS
 static cJSON_bool print_value(const cJSON * const item, printbuffer * const output_buffer);
+#else
+#define print_value print_value_internal
+#endif
 static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buffer);
 static cJSON_bool print_array(const cJSON * const item, printbuffer * const output_buffer);
 static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_buffer);
@@ -1641,17 +2022,26 @@ static parse_buffer *buffer_skip_whitespace(parse_buffer * const buffer)
             {
                 if (current[1] == '/')
                 {
+#if CJSON_COMMENTS
+                    size_t comment_start = buffer->offset;
+#endif
                     buffer->offset += 2;
                     while (can_access_at_index(buffer, 0)
                            && !is_line_terminator(buffer_at_offset(buffer), buffer->length - buffer->offset))
                     {
                         buffer->offset++;
                     }
+#if CJSON_COMMENTS
+                    capture_comment(buffer, comment_start, buffer->offset);
+#endif
                     continue;
                 }
                 if (current[1] == '*')
                 {
                     cJSON_bool terminated = false;
+#if CJSON_COMMENTS
+                    size_t comment_start = buffer->offset;
+#endif
 
                     buffer->offset += 2;
                     while (can_access_at_index(buffer, 1))
@@ -1670,6 +2060,12 @@ static parse_buffer *buffer_skip_whitespace(parse_buffer * const buffer)
                         buffer->offset = buffer->length;
                         unterminated_comment = true;
                     }
+#if CJSON_COMMENTS
+                    else
+                    {
+                        capture_comment(buffer, comment_start, buffer->offset);
+                    }
+#endif
                     continue;
                 }
             }
@@ -1728,8 +2124,10 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithOpts(const char *value, const char **return
 /* Parse an object - create a new root, and populate. */
 static cJSON *parse_with_length_opts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated, unsigned char syntax)
 {
-    parse_buffer buffer = { 0, 0, 0, 0, { 0, 0, 0 }, 0 };
+    parse_buffer buffer;
     cJSON *item = NULL;
+
+    memset(&buffer, 0, sizeof(buffer));
 
     /* reset error position */
     global_error.json = NULL;
@@ -1757,11 +2155,19 @@ static cJSON *parse_with_length_opts(const char *value, size_t buffer_length, co
         /* parse failure. ep is set. */
         goto fail;
     }
+#if CJSON_COMMENTS
+    /* comments left after the root value (only possible without the
+     * null-termination check) belong behind it */
+    take_pending_comments(&buffer, item, comment_after);
+#endif
 
     /* if we require null-terminated JSON without appended garbage, skip and then check for a null terminator */
     if (require_null_terminated)
     {
         buffer_skip_whitespace(&buffer);
+#if CJSON_COMMENTS
+        take_pending_comments(&buffer, item, comment_after);
+#endif
         if ((buffer.offset >= buffer.length) || buffer_at_offset(&buffer)[0] != '\0')
         {
             goto fail;
@@ -1775,6 +2181,10 @@ static cJSON *parse_with_length_opts(const char *value, size_t buffer_length, co
     return item;
 
 fail:
+#if CJSON_COMMENTS
+    free_comment_list(buffer.pending_comments);
+    buffer.pending_comments = NULL;
+#endif
     if (item != NULL)
     {
         cJSON_Delete(item);
@@ -2022,6 +2432,11 @@ static cJSON_bool parse_value(cJSON * const item, parse_buffer * const input_buf
         return false; /* no input */
     }
 
+#if CJSON_COMMENTS
+    /* comments that were skipped just before this value belong in front of it */
+    take_pending_comments(input_buffer, item, comment_before);
+#endif
+
     /* parse the different types of values */
     /* null */
     if (can_read(input_buffer, 4) && (strncmp((const char*)buffer_at_offset(input_buffer), "null", 4) == 0))
@@ -2093,7 +2508,7 @@ static cJSON_bool parse_value(cJSON * const item, parse_buffer * const input_buf
 }
 
 /* Render a value to text. */
-static cJSON_bool print_value(const cJSON * const item, printbuffer * const output_buffer)
+static cJSON_bool print_value_internal(const cJSON * const item, printbuffer * const output_buffer)
 {
     unsigned char *output = NULL;
 
@@ -2166,6 +2581,42 @@ static cJSON_bool print_value(const cJSON * const item, printbuffer * const outp
     }
 }
 
+/* Render a value including the comments attached to a top-level item. Nested
+ * items are handled by print_array and print_object. */
+#if CJSON_COMMENTS
+static cJSON_bool print_value(const cJSON * const item, printbuffer * const output_buffer)
+{
+    cJSON_bool printed = false;
+
+    if ((item == NULL) || (output_buffer == NULL))
+    {
+        return false;
+    }
+
+    if (output_buffer->format && (output_buffer->depth == 0))
+    {
+        if (!print_comments_before(item->comments, output_buffer, false))
+        {
+            return false;
+        }
+    }
+
+    printed = print_value_internal(item, output_buffer);
+    update_offset(output_buffer);
+
+    if (printed && output_buffer->format && (output_buffer->depth == 0))
+    {
+        cJSON_bool newline = false;
+        if (!print_comments_after(item->comments, output_buffer, &newline))
+        {
+            return false;
+        }
+    }
+
+    return printed;
+}
+#endif
+
 /* Build an array from input text. */
 static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buffer)
 {
@@ -2189,6 +2640,9 @@ static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buf
     if (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == ']'))
     {
         /* empty array */
+#if CJSON_COMMENTS
+        take_pending_comments(input_buffer, item, comment_inside);
+#endif
         goto success;
     }
 
@@ -2228,6 +2682,19 @@ static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buf
             goto fail; /* failed to parse value */
         }
         buffer_skip_whitespace(input_buffer);
+#if CJSON_COMMENTS
+        if (input_buffer->pending_comments != NULL)
+        {
+            if (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == ']'))
+            {
+                take_pending_comments(input_buffer, item, comment_inside);
+            }
+            else
+            {
+                take_pending_comments(input_buffer, current_item, comment_after);
+            }
+        }
+#endif
 
         if (cannot_access_at_index(input_buffer, 0) || (buffer_at_offset(input_buffer)[0] != ','))
         {
@@ -2240,6 +2707,9 @@ static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buf
         if ((input_buffer->syntax != syntax_json) && can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == ']'))
         {
             /* trailing comma */
+#if CJSON_COMMENTS
+            take_pending_comments(input_buffer, item, comment_inside);
+#endif
             break;
         }
 #endif
@@ -2277,8 +2747,10 @@ fail:
 static cJSON_bool print_array(const cJSON * const item, printbuffer * const output_buffer)
 {
     unsigned char *output_pointer = NULL;
-    size_t length = 0;
     cJSON *current_element = item->child;
+#if !CJSON_COMMENTS
+    size_t length = 0;
+#endif
 
     if (output_buffer == NULL)
     {
@@ -2304,11 +2776,63 @@ static cJSON_bool print_array(const cJSON * const item, printbuffer * const outp
 
     while (current_element != NULL)
     {
+#if CJSON_COMMENTS
+        if (output_buffer->format && !print_comments_before(current_element->comments, output_buffer, false))
+        {
+            return false;
+        }
+#endif
         if (!print_value(current_element, output_buffer))
         {
             return false;
         }
         update_offset(output_buffer);
+#if CJSON_COMMENTS
+        if (output_buffer->format)
+        {
+            if (current_element->next)
+            {
+                cJSON_bool newline = false;
+                /* comments behind this element stay behind it: they are
+                 * written before the comma so that parsing attaches them to
+                 * the same element again */
+                if (!print_comments_after(current_element->comments, output_buffer, &newline))
+                {
+                    return false;
+                }
+                output_pointer = ensure(output_buffer, 3);
+                if (output_pointer == NULL)
+                {
+                    return false;
+                }
+                *output_pointer++ = ',';
+                *output_pointer++ = ' ';
+                *output_pointer = '\0';
+                output_buffer->offset += 2;
+            }
+            else
+            {
+                /* the last element's comments end up inside the array when it
+                 * is parsed again, so print them the way "inside" comments are
+                 * printed */
+                if (!print_comments_inside(current_element->comments, output_buffer, false, comment_after))
+                {
+                    return false;
+                }
+            }
+        }
+        else if (current_element->next)
+        {
+            output_pointer = ensure(output_buffer, 2);
+            if (output_pointer == NULL)
+            {
+                return false;
+            }
+            *output_pointer++ = ',';
+            *output_pointer = '\0';
+            output_buffer->offset++;
+        }
+#else
         if (current_element->next)
         {
             length = (size_t) (output_buffer->format ? 2 : 1);
@@ -2325,8 +2849,16 @@ static cJSON_bool print_array(const cJSON * const item, printbuffer * const outp
             *output_pointer = '\0';
             output_buffer->offset += length;
         }
+#endif
         current_element = current_element->next;
     }
+
+#if CJSON_COMMENTS
+    if (output_buffer->format && !print_comments_inside(item->comments, output_buffer, false, comment_inside))
+    {
+        return false;
+    }
+#endif
 
     output_pointer = ensure(output_buffer, 2);
     if (output_pointer == NULL)
@@ -2361,6 +2893,9 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
     buffer_skip_whitespace(input_buffer);
     if (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == '}'))
     {
+#if CJSON_COMMENTS
+        take_pending_comments(input_buffer, item, comment_inside);
+#endif
         goto success; /* empty object */
     }
 
@@ -2436,6 +2971,19 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
             goto fail; /* failed to parse value */
         }
         buffer_skip_whitespace(input_buffer);
+#if CJSON_COMMENTS
+        if (input_buffer->pending_comments != NULL)
+        {
+            if (can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == '}'))
+            {
+                take_pending_comments(input_buffer, item, comment_inside);
+            }
+            else
+            {
+                take_pending_comments(input_buffer, current_item, comment_after);
+            }
+        }
+#endif
 
         if (cannot_access_at_index(input_buffer, 0) || (buffer_at_offset(input_buffer)[0] != ','))
         {
@@ -2448,6 +2996,9 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
         if ((input_buffer->syntax != syntax_json) && can_access_at_index(input_buffer, 0) && (buffer_at_offset(input_buffer)[0] == '}'))
         {
             /* trailing comma */
+#if CJSON_COMMENTS
+            take_pending_comments(input_buffer, item, comment_inside);
+#endif
             break;
         }
 #endif
@@ -2528,6 +3079,12 @@ static cJSON_bool print_object(const cJSON * const item, printbuffer * const out
                 *output_pointer++ = '\t';
             }
             output_buffer->offset += output_buffer->depth;
+#if CJSON_COMMENTS
+            if (!print_comments_before(current_item->comments, output_buffer, true))
+            {
+                return false;
+            }
+#endif
         }
 
         /* print key */
@@ -2557,6 +3114,58 @@ static cJSON_bool print_object(const cJSON * const item, printbuffer * const out
         }
         update_offset(output_buffer);
 
+#if CJSON_COMMENTS
+        if (output_buffer->format)
+        {
+            if (current_item->next)
+            {
+                cJSON_bool newline = false;
+                /* keep "after" comments behind their member: print them before
+                 * the comma so a reparse attaches them to the same member */
+                if (!print_comments_after(current_item->comments, output_buffer, &newline))
+                {
+                    return false;
+                }
+                output_pointer = ensure(output_buffer, 3);
+                if (output_pointer == NULL)
+                {
+                    return false;
+                }
+                *output_pointer++ = ',';
+                *output_pointer++ = '\n';
+                *output_pointer = '\0';
+                output_buffer->offset += 2;
+            }
+            else
+            {
+                /* the last member's comments become "inside" comments of the
+                 * object when the output is parsed again */
+                output_pointer = ensure(output_buffer, 2);
+                if (output_pointer == NULL)
+                {
+                    return false;
+                }
+                *output_pointer++ = '\n';
+                *output_pointer = '\0';
+                output_buffer->offset++;
+                if (!print_comments_inside(current_item->comments, output_buffer, true, comment_after))
+                {
+                    return false;
+                }
+            }
+        }
+        else if (current_item->next)
+        {
+            output_pointer = ensure(output_buffer, 2);
+            if (output_pointer == NULL)
+            {
+                return false;
+            }
+            *output_pointer++ = ',';
+            *output_pointer = '\0';
+            output_buffer->offset++;
+        }
+#else
         /* print comma if not last */
         length = ((size_t)(output_buffer->format ? 1 : 0) + (size_t)(current_item->next ? 1 : 0));
         output_pointer = ensure(output_buffer, length + 1);
@@ -2575,9 +3184,17 @@ static cJSON_bool print_object(const cJSON * const item, printbuffer * const out
         }
         *output_pointer = '\0';
         output_buffer->offset += length;
+#endif
 
         current_item = current_item->next;
     }
+
+#if CJSON_COMMENTS
+    if (output_buffer->format && !print_comments_inside(item->comments, output_buffer, true, comment_inside))
+    {
+        return false;
+    }
+#endif
 
     output_pointer = ensure(output_buffer, output_buffer->format ? (output_buffer->depth + 1) : 2);
     if (output_pointer == NULL)
@@ -3161,6 +3778,100 @@ CJSON_PUBLIC(cJSON_bool) cJSON_ReplaceItemInObjectCaseSensitive(cJSON *object, c
     return replace_item_in_object(object, string, newitem, true);
 }
 
+#if CJSON_COMMENTS
+/* Attach a comment to an item, normalizing plain text to a line comment. */
+static cJSON_bool add_comment(cJSON * const item, const char * const comment, unsigned char placement)
+{
+    size_t length = 0;
+    size_t prefix = 0;
+    char *text = NULL;
+
+    if ((item == NULL) || (comment == NULL) || (comment[0] == '\0'))
+    {
+        return false;
+    }
+
+    if ((comment[0] == '/') && (comment[1] == '/'))
+    {
+        const char *current = comment;
+        while (*current != '\0')
+        {
+            if ((*current == '\n') || (*current == '\r'))
+            {
+                return false;
+            }
+            current++;
+        }
+    }
+    else if ((comment[0] == '/') && (comment[1] == '*'))
+    {
+        length = strlen(comment);
+        if ((length < 4) || (comment[length - 2] != '*') || (comment[length - 1] != '/'))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        const char *current = comment;
+        while (*current != '\0')
+        {
+            if ((*current == '\n') || (*current == '\r'))
+            {
+                return false;
+            }
+            current++;
+        }
+        prefix = 3; /* "// " */
+    }
+
+    if (placement == comment_inside)
+    {
+        int type = item->type & 0xFF;
+        if ((type != cJSON_Array) && (type != cJSON_Object))
+        {
+            return false;
+        }
+    }
+
+    length = strlen(comment);
+    text = (char*)global_hooks.allocate(prefix + length + 1);
+    if (text == NULL)
+    {
+        return false;
+    }
+
+    if (prefix == 3)
+    {
+        memcpy(text, "// ", 3);
+    }
+    memcpy(text + prefix, comment, length + 1);
+
+    if (!append_comment(&item->comments, text, placement))
+    {
+        global_hooks.deallocate(text);
+        return false;
+    }
+
+    return true;
+}
+
+CJSON_PUBLIC(cJSON_bool) cJSON_AddCommentBefore(cJSON *item, const char *comment)
+{
+    return add_comment(item, comment, comment_before);
+}
+
+CJSON_PUBLIC(cJSON_bool) cJSON_AddCommentAfter(cJSON *item, const char *comment)
+{
+    return add_comment(item, comment, comment_after);
+}
+
+CJSON_PUBLIC(cJSON_bool) cJSON_AddCommentInside(cJSON *item, const char *comment)
+{
+    return add_comment(item, comment, comment_inside);
+}
+#endif /* CJSON_COMMENTS */
+
 /* Create basic types: */
 CJSON_PUBLIC(cJSON *) cJSON_CreateNull(void)
 {
@@ -3528,6 +4239,16 @@ cJSON * cJSON_Duplicate_rec(const cJSON *item, size_t depth, cJSON_bool recurse)
             goto fail;
         }
     }
+#if CJSON_COMMENTS
+    if (item->comments)
+    {
+        newitem->comments = duplicate_comment_list(item->comments);
+        if (!newitem->comments)
+        {
+            goto fail;
+        }
+    }
+#endif
     /* If non-recursive, then we're done! */
     if (!recurse)
     {
