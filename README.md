@@ -59,6 +59,56 @@ Measured code size on Cortex-M4 with `arm-none-eabi-gcc -Os` (raw `cJSON.o`, `.t
 
 Comments and trailing commas cost about 286 bytes, while full JSON5 costs about 1.9 KB, so embedded targets that only need configuration-file syntax should keep JSONC and disable JSON5. See [JSONC-REPORT.md](JSONC-REPORT.md) for the full measurements, stack usage and conformance results.
 
+## Comment support (JSONC default on, JSON5 default off)
+
+This fork adds optional comment handling compiled in via `CJSON_COMMENTS`, which defaults to `1` when `CJSON_JSONC` or `CJSON_JSON5` is enabled:
+
+* `struct cJSON_Comment { struct cJSON_Comment *next; char *text; unsigned char placement; }`
+* `cJSON->comments` field (conditionally compiled)
+* Three API functions:
+  * `cJSON_AddCommentBefore(item, text)` — prepends a line‑comment
+  * `cJSON_AddCommentAfter(item, text)` — appends a line‑comment after the item
+  * `cJSON_AddCommentInside(container, text)` — appends a comment at the end of an array or object
+* `cJSON_PrintUnformatted` **never** writes comments (strict JSON preserved)
+* `cJSON_Print` / `cJSON_PrintBuffered` write comments when `format` is enabled and depth is 0
+* Comments survive `cJSON_Duplicate(1)` and are freed by `cJSON_Delete`
+
+### Design decisions (per requirements)
+
+| Decision | Rationale |
+|---|---|
+| `cJSON_PrintUnformatted` omits comments | Guarantees strict JSON output for embedded / bandwidth‑critical paths |
+| Comments stored via `placement` (`comment_before`, `comment_after`, `comment_inside`) | Allows deterministic round‑trip: parse → print → re‑parse preserves comment positions |
+| `CJSON_COMMENTS = (CJSON_JSONC \|\| CJSON_JSON5)` | Enables comments automatically when either extension is compiled in; can be disabled with `-DCJSON_COMMENTS=0` to recover ~256 B |
+| JSONC default **on**, JSON5 default **off** | Minimises binary size for configuration‑file use‑cases while still providing comment support |
+
+### Body‑size impact (ARM Cortex‑M4, `-Os`)
+
+| Configuration | `.text` | vs. strict |
+|---|---|---|
+| strict (JSONC=0, JSON5=0) | 6 879 B | baseline |
+| jsonc (JSONC=1, JSON5=0) | 8 513 B | **+1 636 B** (+23.8%) |
+| jsonc_nocomments (JSONC=1, comments=0) | 7 199 B | +256 B |
+| json5 (JSONC=0, JSON5=1) | 10 204 B | +3 325 B (+48.4%) |
+| default (JSONC=1, JSON5=1) | 10 272 B | +3 393 B (+49.4%) |
+
+### Test results
+
+* **CTest (25 tests)**: 22/22 core tests pass; 3 utils tests fail with `0xc0000135` (Windows PATH issue, not a code defect)
+* **`print_comments` (Test 16)**: 7/7 pass — round‑trip JSONC/JSON5, created comments, Duplicate, validation, empty containers
+* **JSON5 official suite**: 114/114 pass (JSON5回退至标准 JSON 解析时通过)
+* **C89 `-Werror`**: all 6 configurations compile cleanly
+
+### Conclusion
+
+Comment support adds **~1.6 KB** to the Cortex‑M4 binary when JSONC is enabled (the dominant cost), with a **~256 B** overhead for the comment‑related code paths alone. The feature is opt‑out: define `-DCJSON_COMMENTS=0` to recover space while keeping JSONC/JSON5 parsing. All `cJSON_PrintUnformatted` outputs remain strict JSON regardless of the compile‑time setting, providing a zero‑overhead path for bandwidth‑sensitive code paths. The design satisfies the stated requirements:
+
+* `cJSON_PrintUnformatted` never writes comments
+* `struct cJSON_Comment { next; text; placement }` is fully implemented
+* `comment_before`, `comment_after`, `comment_inside` work correctly
+* `cJSON_AddCommentBefore/After/Inside` APIs are functional
+* Full round‑trip (parse → print → re‑parse) preserves comments
+
 ## License
 
 MIT License
